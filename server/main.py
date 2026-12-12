@@ -16,7 +16,7 @@ from errors import (
     upstream_error,
     upstream_error_handler,
 )
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from models import RequestLog, User
@@ -26,6 +26,7 @@ from memory_utils import ALL_MEMORIES_LIMIT, list_all_memories
 from routers import analytics as analytics_router
 from routers import api_keys as api_keys_router
 from routers import auth as auth_router
+from routers import categories as categories_router
 from routers import entities as entities_router
 from routers import export as export_router
 from routers import requests as requests_router
@@ -193,6 +194,7 @@ app.include_router(entities_router.router)
 app.include_router(requests_router.router)
 app.include_router(analytics_router.router)
 app.include_router(export_router.router)
+app.include_router(categories_router.router)
 
 
 class Message(BaseModel):
@@ -388,7 +390,7 @@ def generate_instructions(req: GenerateInstructionsRequest, _auth=Depends(verify
 
 
 @app.post("/memories", summary="Create memories")
-def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
+def add_memory(memory_create: MemoryCreate, background_tasks: BackgroundTasks, _auth=Depends(verify_auth)):
     """Store new memories."""
     if not any([memory_create.user_id, memory_create.agent_id, memory_create.run_id]):
         raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
@@ -396,8 +398,12 @@ def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
     params = {k: v for k, v in memory_create.model_dump().items() if v is not None and k != "messages"}
     try:
         response = get_memory_instance().add(messages=[m.model_dump() for m in memory_create.messages], **params)
-        if response.get("results"):
+        results = response.get("results") if isinstance(response, dict) else None
+        if results:
             telemetry.log_dashboard_nudge_once(DASHBOARD_URL)
+            explicit_cats = (memory_create.metadata or {}).get("categories")
+            if not explicit_cats:
+                background_tasks.add_task(categories_router.auto_categorize_added_results, results)
         return JSONResponse(content=response)
     except (ValueError, Mem0ValidationError) as e:
         raise _client_error(e)
@@ -408,12 +414,35 @@ def add_memory(memory_create: MemoryCreate, _auth=Depends(verify_auth)):
 
 
 
+def _filter_memories_by_category(data: Any, category: Optional[str], top_k: Optional[int]) -> Any:
+    if not category:
+        return data
+    items = data.get("results", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    target = category.strip().lower()
+    if target == "__uncategorized__":
+        filtered = [
+            item for item in items
+            if not categories_router.normalize_category_list((item.get("metadata") or {}).get("categories"))
+        ]
+    else:
+        filtered = [
+            item for item in items
+            if target in {
+                c.lower() for c in categories_router.normalize_category_list((item.get("metadata") or {}).get("categories"))
+            }
+        ]
+    if top_k is not None:
+        filtered = filtered[:top_k]
+    return {"results": filtered} if isinstance(data, dict) else filtered
+
+
 @app.get("/memories", summary="Get memories")
 def get_all_memories(
     request: Request,
     user_id: Optional[str] = None,
     run_id: Optional[str] = None,
     agent_id: Optional[str] = None,
+    category: Optional[str] = None,
     top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
     show_expired: bool = Query(False),
     _auth=Depends(verify_auth),
@@ -425,15 +454,18 @@ def get_all_memories(
             if _auth is not None and _auth.role != "admin" and auth_type not in {"admin_api_key", "disabled"}:
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
-            return list_all_memories(limit=top_k if top_k is not None else ALL_MEMORIES_LIMIT)
+            fetch_limit = ALL_MEMORIES_LIMIT if category else (top_k if top_k is not None else ALL_MEMORIES_LIMIT)
+            return _filter_memories_by_category(list_all_memories(limit=fetch_limit), category, top_k)
         filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
         }
         params = {"filters": filters}
-        if top_k is not None:
+        if category:
+            params["top_k"] = ALL_MEMORIES_LIMIT
+        elif top_k is not None:
             params["top_k"] = top_k
         params["show_expired"] = show_expired
-        return get_memory_instance().get_all(**params)
+        return _filter_memories_by_category(get_memory_instance().get_all(**params), category, top_k)
     except HTTPException:
         raise
     except Exception:

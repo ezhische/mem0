@@ -40,3 +40,9 @@ export const ANALYTICS_ENDPOINTS = {
 export const EXPORT_ENDPOINTS = {
   BASE: "/export",
 } as const;
+
+export const CATEGORIES_ENDPOINTS = {
+  BASE: "/categories",
+  CLASSIFY: "/categories/classify",
+  ASSIGN: "/categories/assign",
+} as const;

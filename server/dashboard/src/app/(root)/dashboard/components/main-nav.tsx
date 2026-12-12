@@ -146,7 +146,7 @@ export function MainNav({
                       title: "Categories",
                       url: "/dashboard/categories",
                       icon: Tags,
-                      locked: true,
+                      locked: false,
                     },
                     {
                       title: "Webhooks",

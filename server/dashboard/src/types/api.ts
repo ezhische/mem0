@@ -4,6 +4,7 @@ export interface Memory {
   user_id?: string;
   agent_id?: string;
   run_id?: string;
+  metadata?: Record<string, unknown> & { categories?: string[] };
   created_at?: string;
   updated_at?: string;
 }
@@ -114,4 +115,29 @@ export interface ExportJsonPayload {
     created_at: string;
     updated_at: string;
   }>;
+}
+
+export interface CategorySummary {
+  name: string;
+  description: string;
+  count: number;
+}
+
+export interface DiscoveredCategory {
+  name: string;
+  count: number;
+}
+
+export interface CategoriesResponse {
+  auto_categorize: boolean;
+  categories: CategorySummary[];
+  discovered_categories: DiscoveredCategory[];
+  uncategorized_count: number;
+  total_memories: number;
+}
+
+export interface ClassifyResponse {
+  processed: number;
+  updated: number;
+  skipped: number;
 }

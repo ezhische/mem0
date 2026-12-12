@@ -51,3 +51,49 @@ def list_all_memories(limit: int = ALL_MEMORIES_LIMIT) -> Dict[str, Any]:
 def iter_payloads(limit: int = SCAN_LIMIT) -> List[Dict[str, Any]]:
     """Return raw payload dicts for vector store rows up to `limit`."""
     return [getattr(row, "payload", None) or {} for row in list_vector_rows(limit=limit)]
+
+
+def normalize_category_list(raw: Any) -> List[str]:
+    """Extract a deduplicated list of non-empty category strings."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = [raw]
+    elif isinstance(raw, list):
+        items = [str(item) for item in raw if item is not None]
+    else:
+        return []
+    seen = set()
+    cleaned: List[str] = []
+    for item in items:
+        val = item.strip()
+        if val and val.lower() not in seen:
+            seen.add(val.lower())
+            cleaned.append(val)
+    return cleaned
+
+
+def filter_memories_by_categories(
+    items: List[Dict[str, Any]],
+    categories: List[str],
+    limit: int | None = None,
+) -> List[Dict[str, Any]]:
+    """Filter memory dicts by category names or `__uncategorized__`."""
+    targets = {c.strip().lower() for c in categories if c and c.strip()}
+    if not targets:
+        return items[:limit] if limit is not None else items
+
+    include_uncategorized = "__uncategorized__" in targets
+    target_names = targets - {"__uncategorized__"}
+
+    filtered: List[Dict[str, Any]] = []
+    for item in items:
+        item_cats = {
+            c.lower()
+            for c in normalize_category_list((item.get("metadata") or {}).get("categories"))
+        }
+        if (include_uncategorized and not item_cats) or (target_names and bool(item_cats & target_names)):
+            filtered.append(item)
+            if limit is not None and len(filtered) >= limit:
+                break
+    return filtered

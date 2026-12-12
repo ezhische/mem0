@@ -55,7 +55,7 @@ When to search (search_memories):
   or decision being discussed.
 - Before asking the user something they may already have told an assistant (preferences, setup,
   earlier decisions), and when they refer to something as already known ("as before", "my server").
-- A search is cheap; when unsure whether memory could help, search.
+- A search is cheap; when unsure whether memory could help, search. You can pass `category` (see `list_categories`) to narrow `search_memories` or `get_memories` to a specific topic.
 
 When to save (add_memory):
 - Durable facts about the user and their work: preferences, how they like things done, decisions
@@ -147,7 +147,18 @@ def _dump(value: Any) -> str:
 
 
 @mcp.tool()
-async def add_memory(text: str, metadata: Optional[dict] = None, infer: bool = True) -> str:
+async def list_categories() -> str:
+    """List available memory categories, descriptions, and memory counts."""
+    return _dump(await _api("GET", "/categories"))
+
+
+@mcp.tool()
+async def add_memory(
+    text: str,
+    metadata: Optional[dict] = None,
+    infer: bool = True,
+    categories: Optional[list[str]] = None,
+) -> str:
     """Save durable information to the user's shared long-term memory.
 
     Use for preferences, decisions and their reasons, project and environment
@@ -160,41 +171,55 @@ async def add_memory(text: str, metadata: Optional[dict] = None, infer: bool = T
     text and merges them with existing memories; set infer=false to store the
     text verbatim as one memory (use this for exact wording such as commands,
     paths, or identifiers). `metadata` is optional free-form tags, for example
-    {"project": "name"}.
+    {"project": "name"}. `categories` is optional; when omitted, the server
+    auto-categorizes new memories in the background.
     """
     body: dict[str, Any] = {
         "messages": [{"role": "user", "content": text}],
         "user_id": DEFAULT_USER_ID,
         "infer": infer,
     }
-    if metadata:
-        body["metadata"] = metadata
+    merged_meta = dict(metadata) if metadata else {}
+    if categories:
+        merged_meta["categories"] = categories
+    if merged_meta:
+        body["metadata"] = merged_meta
     return _dump(await _api("POST", "/memories", json=body))
 
 
 @mcp.tool()
-async def search_memories(query: str, top_k: int = 10) -> str:
+async def search_memories(query: str, top_k: int = 10, category: Optional[str] = None) -> str:
     """Search the user's shared long-term memory by meaning.
 
     Call this at the start of a task for the topic at hand, and before asking
     the user about preferences, setup, or earlier decisions. Phrase `query` as
     a natural-language question or topic; search again with different wording
-    if the first result set misses. Returns memories with ids (needed for
-    update_memory and delete_memory) and relevance scores; low-scoring results
-    may be unrelated.
+    if the first result set misses. Optionally pass `category` (see
+    `list_categories`) to restrict results to that category. Returns memories
+    with ids (needed for update_memory and delete_memory) and relevance scores;
+    low-scoring results may be unrelated.
     """
-    body = {"query": query, "filters": {"user_id": DEFAULT_USER_ID}, "top_k": max(1, min(top_k, 50))}
+    body: dict[str, Any] = {
+        "query": query,
+        "filters": {"user_id": DEFAULT_USER_ID},
+        "top_k": max(1, min(top_k, 50)),
+    }
+    if category:
+        body["category"] = category
     return _dump(await _api("POST", "/search", json=body))
 
 
 @mcp.tool()
-async def get_memories(top_k: int = 100) -> str:
+async def get_memories(top_k: int = 100, category: Optional[str] = None) -> str:
     """List stored memories without a query.
 
-    For reviewing or cleaning up what is remembered. To find memories about a
+    For reviewing or cleaning up what is remembered. Optionally pass `category`
+    (or `"__uncategorized__"`) to filter by category. To find memories about a
     specific topic use search_memories instead.
     """
-    params = {"user_id": DEFAULT_USER_ID, "top_k": max(1, min(top_k, 1000))}
+    params: dict[str, Any] = {"user_id": DEFAULT_USER_ID, "top_k": max(1, min(top_k, 1000))}
+    if category:
+        params["category"] = category
     return _dump(await _api("GET", "/memories", params=params))
 
 
@@ -205,14 +230,28 @@ async def get_memory(memory_id: str) -> str:
 
 
 @mcp.tool()
-async def update_memory(memory_id: str, text: str) -> str:
-    """Replace the text of an existing memory.
+async def update_memory(
+    memory_id: str,
+    text: Optional[str] = None,
+    categories: Optional[list[str]] = None,
+) -> str:
+    """Update the text and/or categories of an existing memory.
 
     Use when a remembered fact has changed or was wrong, instead of adding a
     new memory that contradicts it. `memory_id` comes from search_memories or
-    get_memories; `text` is the full new wording, not a diff.
+    get_memories; `text` is the full new wording, not a diff. Pass `categories`
+    to replace the memory's category tags.
     """
-    return _dump(await _api("PUT", f"/memories/{memory_id}", json={"text": text}))
+    if text is None and categories is None:
+        raise ValueError("Provide at least one of `text` or `categories`.")
+    result: dict[str, Any] = {}
+    if text is not None:
+        result["memory"] = await _api("PUT", f"/memories/{memory_id}", json={"text": text})
+    if categories is not None:
+        result["categories"] = await _api(
+            "PUT", "/categories/assign", json={"memory_id": memory_id, "categories": categories}
+        )
+    return _dump(result)
 
 
 @mcp.tool()

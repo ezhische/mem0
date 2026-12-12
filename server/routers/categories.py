@@ -10,7 +10,7 @@ from auth import require_admin, verify_auth
 from db import SessionLocal, get_db
 from errors import upstream_error
 from fastapi import APIRouter, Depends, HTTPException
-from memory_utils import SCAN_LIMIT, iter_payloads, list_vector_rows
+from memory_utils import SCAN_LIMIT, iter_payloads, list_vector_rows, normalize_category_list
 from models import Settings
 from pydantic import BaseModel, Field
 from server_state import get_memory_instance
@@ -98,26 +98,6 @@ class AssignCategoriesRequest(BaseModel):
 class AssignCategoriesResponse(BaseModel):
     memory_id: str
     categories: List[str]
-
-
-def normalize_category_list(raw: Any) -> List[str]:
-    """Extract a deduplicated list of non-empty category strings."""
-    if not raw:
-        return []
-    if isinstance(raw, str):
-        items = [raw]
-    elif isinstance(raw, list):
-        items = [str(item) for item in raw if item is not None]
-    else:
-        return []
-    seen = set()
-    cleaned: List[str] = []
-    for item in items:
-        val = item.strip()
-        if val and val.lower() not in seen:
-            seen.add(val.lower())
-            cleaned.append(val)
-    return cleaned
 
 
 def load_categories_config(db: Session) -> Tuple[bool, List[Dict[str, str]]]:

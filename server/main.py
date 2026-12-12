@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from models import RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
-from memory_utils import ALL_MEMORIES_LIMIT, list_all_memories
+from memory_utils import ALL_MEMORIES_LIMIT, filter_memories_by_categories, list_all_memories, normalize_category_list
 from routers import analytics as analytics_router
 from routers import api_keys as api_keys_router
 from routers import auth as auth_router
@@ -225,6 +225,8 @@ class SearchRequest(BaseModel):
     user_id: Optional[str] = Field(None, description="Deprecated: pass inside `filters` instead.", deprecated=True)
     run_id: Optional[str] = Field(None, description="Deprecated: pass inside `filters` instead.", deprecated=True)
     agent_id: Optional[str] = Field(None, description="Deprecated: pass inside `filters` instead.", deprecated=True)
+    category: Optional[str] = Field(None, description="Filter results by a single category name (or '__uncategorized__').")
+    categories: Optional[List[str]] = Field(None, description="Filter results matching any of the given category names.")
     filters: Optional[Dict[str, Any]] = None
     top_k: Optional[int] = Field(None, description="Maximum number of results to return.")
     threshold: Optional[float] = Field(None, description="Minimum similarity score for results.")
@@ -414,25 +416,11 @@ def add_memory(memory_create: MemoryCreate, background_tasks: BackgroundTasks, _
 
 
 
-def _filter_memories_by_category(data: Any, category: Optional[str], top_k: Optional[int]) -> Any:
-    if not category:
+def _apply_category_filter(data: Any, categories: List[str], top_k: Optional[int]) -> Any:
+    if not categories:
         return data
     items = data.get("results", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    target = category.strip().lower()
-    if target == "__uncategorized__":
-        filtered = [
-            item for item in items
-            if not categories_router.normalize_category_list((item.get("metadata") or {}).get("categories"))
-        ]
-    else:
-        filtered = [
-            item for item in items
-            if target in {
-                c.lower() for c in categories_router.normalize_category_list((item.get("metadata") or {}).get("categories"))
-            }
-        ]
-    if top_k is not None:
-        filtered = filtered[:top_k]
+    filtered = filter_memories_by_categories(items, categories, limit=top_k)
     return {"results": filtered} if isinstance(data, dict) else filtered
 
 
@@ -455,7 +443,7 @@ def get_all_memories(
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
             fetch_limit = ALL_MEMORIES_LIMIT if category else (top_k if top_k is not None else ALL_MEMORIES_LIMIT)
-            return _filter_memories_by_category(list_all_memories(limit=fetch_limit), category, top_k)
+            return _apply_category_filter(list_all_memories(limit=fetch_limit), [category] if category else [], top_k)
         filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
         }
@@ -465,7 +453,7 @@ def get_all_memories(
         elif top_k is not None:
             params["top_k"] = top_k
         params["show_expired"] = show_expired
-        return _filter_memories_by_category(get_memory_instance().get_all(**params), category, top_k)
+        return _apply_category_filter(get_memory_instance().get_all(**params), [category] if category else [], top_k)
     except HTTPException:
         raise
     except Exception:
@@ -485,7 +473,17 @@ def get_memory(memory_id: str, _auth=Depends(verify_auth)):
 def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
     """Search for memories based on a query."""
     try:
-        filters = search_req.filters or {}
+        filters = dict(search_req.filters or {})
+        category_filter: List[str] = []
+        if search_req.category:
+            category_filter.append(search_req.category)
+        if search_req.categories:
+            category_filter.extend(search_req.categories)
+        for filter_cat_key in ("category", "categories"):
+            if filter_cat_key in filters:
+                category_filter.extend(normalize_category_list(filters.pop(filter_cat_key)))
+        category_filter = normalize_category_list(category_filter)
+
         deprecated_keys = []
         for entity_key in ("user_id", "agent_id", "run_id"):
             entity_val = getattr(search_req, entity_key, None)
@@ -499,7 +497,10 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
                 ", ".join(f'"{k}": "..."' for k in deprecated_keys),
             )
         params = {}
-        if search_req.top_k is not None:
+        if category_filter:
+            requested_top_k = search_req.top_k if search_req.top_k is not None else 10
+            params["top_k"] = max(requested_top_k * 5, 100)
+        elif search_req.top_k is not None:
             params["top_k"] = search_req.top_k
         if search_req.threshold is not None:
             params["threshold"] = search_req.threshold
@@ -507,7 +508,8 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
             params["explain"] = search_req.explain
         if search_req.show_expired is not None:
             params["show_expired"] = search_req.show_expired
-        return get_memory_instance().search(query=search_req.query, filters=filters, **params)
+        result = get_memory_instance().search(query=search_req.query, filters=filters, **params)
+        return _apply_category_filter(result, category_filter, search_req.top_k) if category_filter else result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:

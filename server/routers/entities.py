@@ -7,11 +7,10 @@ from errors import upstream_error
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from schemas import MessageResponse
+from memory_utils import SCAN_LIMIT, iter_payloads
 from server_state import get_memory_instance
 
 router = APIRouter(prefix="/entities", tags=["entities"])
-
-SCAN_LIMIT = 10_000
 
 EntityType = Literal["user", "agent", "run"]
 TYPE_TO_FIELD: dict[EntityType, str] = {"user": "user_id", "agent": "agent_id", "run": "run_id"}
@@ -23,12 +22,6 @@ class Entity(BaseModel):
     total_memories: int
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
-
-
-def _iter_payloads() -> list[dict[str, Any]]:
-    results = get_memory_instance().vector_store.list(top_k=SCAN_LIMIT)
-    rows = results[0] if results and isinstance(results, list) and isinstance(results[0], list) else results or []
-    return [getattr(row, "payload", None) or {} for row in rows]
 
 
 def _parse_timestamp(value: Any) -> Optional[datetime]:
@@ -46,7 +39,7 @@ def list_entities(_auth=Depends(verify_auth)):
         lambda: {"total_memories": 0, "created_at": None, "updated_at": None}
     )
 
-    for payload in _iter_payloads():
+    for payload in iter_payloads(limit=SCAN_LIMIT):
         created = _parse_timestamp(payload.get("created_at"))
         updated = _parse_timestamp(payload.get("updated_at")) or created
 

@@ -9,6 +9,7 @@ import {
   FolderInput,
   GalleryVerticalEnd,
   KeyRound,
+  Lock,
   Settings,
   Tags,
   Users,
@@ -17,7 +18,6 @@ import {
 } from "lucide-react";
 import { useSelector } from "react-redux";
 import { RootState } from "@/store/store";
-import { Badge } from "@/components/ui/badge";
 import {
   Collapsible,
   CollapsibleContent,
@@ -118,7 +118,7 @@ export function MainNav({
                 {!isSidebarCollapsed && (
                   <CollapsibleTrigger asChild>
                     <SidebarGroupLabel className="cursor-pointer mb-0">
-                      CLOUD FEATURES
+                      FEATURES
                       <ChevronDown
                         className={cn(
                           "size-3 transition-transform duration-200",
@@ -131,24 +131,28 @@ export function MainNav({
                 <CollapsibleContent className="flex flex-col gap-0">
                   {[
                     {
-                      title: "Categories",
-                      url: "/dashboard/categories",
-                      icon: Tags,
-                    },
-                    {
-                      title: "Webhooks",
-                      url: "/dashboard/webhooks",
-                      icon: WebhookIcon,
-                    },
-                    {
                       title: "Analytics",
                       url: "/dashboard/analytics",
                       icon: ChartLine,
+                      locked: false,
                     },
                     {
                       title: "Export",
                       url: "/dashboard/export",
                       icon: FolderInput,
+                      locked: false,
+                    },
+                    {
+                      title: "Categories",
+                      url: "/dashboard/categories",
+                      icon: Tags,
+                      locked: true,
+                    },
+                    {
+                      title: "Webhooks",
+                      url: "/dashboard/webhooks",
+                      icon: WebhookIcon,
+                      locked: true,
                     },
                   ].map((item) => (
                     <SidebarMenuItem key={item.title}>
@@ -171,12 +175,9 @@ export function MainNav({
                           {!isSidebarCollapsed && (
                             <>
                               <span>{item.title}</span>
-                              <Badge
-                                variant="outline"
-                                className="ml-auto text-memGold-600 border-memGold-300 typo-caption-sm px-1.5 py-0"
-                              >
-                                PRO
-                              </Badge>
+                              {item.locked && (
+                                <Lock className="ml-auto size-3 text-onSurface-default-tertiary" />
+                              )}
                             </>
                           )}
                         </Link>

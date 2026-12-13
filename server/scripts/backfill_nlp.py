@@ -6,7 +6,15 @@ import uuid
 from collections import defaultdict
 from typing import Any, Dict, List, Tuple
 
+import sys
+from pathlib import Path
+
+_SERVER_DIR = str(Path(__file__).resolve().parents[1])
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
 import main  # noqa: F401 - initializes runtime state from environment
+import temporal
 from mem0.memory.main import _vector_store_list_rows
 from mem0.utils.entity_extraction import extract_entities_batch
 from mem0.utils.lemmatization import lemmatize_for_bm25
@@ -134,15 +142,37 @@ def main_cli() -> None:
         for k in total_stats:
             total_stats[k] += stats[k]
 
+    temporal_targets: List[Tuple[str, str, str | None]] = []
+    for row in rows:
+        payload = getattr(row, "payload", None) or {}
+        text = str(payload.get("data") or "").strip()
+        if not text:
+            continue
+        if isinstance(payload.get("temporal"), dict):
+            continue
+        ref = payload.get("updated_at") or payload.get("created_at")
+        temporal_targets.append((str(row.id), text, str(ref) if ref else None))
+
+    temporal_updated = 0
+    if temporal.TEMPORAL_ENABLED and temporal_targets:
+        for idx in range(0, len(temporal_targets), temporal.TEMPORAL_BATCH_SIZE):
+            chunk = temporal_targets[idx : idx + temporal.TEMPORAL_BATCH_SIZE]
+            extracted = temporal.extract_temporal_batch(chunk)
+            for mem_id, _, _ in chunk:
+                tdata = extracted.get(mem_id)
+                if tdata and temporal.assign_temporal_to_memory(mem_id, tdata):
+                    temporal_updated += 1
+
     erows = _vector_store_list_rows(m.entity_store.list(top_k=10000))
     print(
-        "Backfill done: memories=%d, lemmas_updated=%d, unique_entities=%d, inserted=%d, updated=%d, entity_store_total=%d" % (
+        "Backfill done: memories=%d, lemmas_updated=%d, unique_entities=%d, inserted=%d, updated=%d, entity_store_total=%d, temporal_updated=%d" % (
             len(rows),
             lemmas_updated,
             total_stats["unique_entities"],
             total_stats["inserted"],
             total_stats["updated"],
             len(erows),
+            temporal_updated,
         )
     )
 

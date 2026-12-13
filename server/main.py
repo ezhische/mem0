@@ -23,6 +23,7 @@ from models import RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
 import dedup
+import temporal
 from memory_utils import ALL_MEMORIES_LIMIT, filter_memories, list_all_memories, normalize_category_list, normalize_project_name
 from routers import analytics as analytics_router
 from routers import api_keys as api_keys_router
@@ -510,11 +511,11 @@ def add_memory(memory_create: MemoryCreate, background_tasks: BackgroundTasks, _
 
         if results:
             telemetry.log_dashboard_nudge_once(DASHBOARD_URL)
-            explicit_cats = metadata.get("categories")
-            if not explicit_cats:
-                to_categorize = [r for r in results if r.get("event") in ("ADD", "UPDATE")]
-                if to_categorize:
-                    background_tasks.add_task(categories_router.auto_categorize_added_results, to_categorize)
+            to_enrich = [r for r in results if r.get("event") in ("ADD", "UPDATE")]
+            if to_enrich:
+                background_tasks.add_task(temporal.auto_extract_temporal_results, to_enrich)
+                if not metadata.get("categories"):
+                    background_tasks.add_task(categories_router.auto_categorize_added_results, to_enrich)
         return JSONResponse(content=response)
     except HTTPException:
         raise
@@ -627,10 +628,13 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
                 ", ".join(f'"{k}": "..."' for k in deprecated_keys),
             )
         has_post_filter = bool(category_filter or project_filter)
+        use_temporal = temporal.is_temporal_rerank_needed(search_req.query)
         params = {}
+        requested_top_k = search_req.top_k if search_req.top_k is not None else 20
         if has_post_filter:
-            requested_top_k = search_req.top_k if search_req.top_k is not None else 10
-            params["top_k"] = max(requested_top_k * 5, 100)
+            params["top_k"] = max((search_req.top_k if search_req.top_k is not None else 10) * 5, 100)
+        elif use_temporal:
+            params["top_k"] = max(requested_top_k * 3, 40)
         elif search_req.top_k is not None:
             params["top_k"] = search_req.top_k
         if search_req.threshold is not None:
@@ -639,8 +643,20 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
             params["explain"] = search_req.explain
         if search_req.show_expired is not None:
             params["show_expired"] = search_req.show_expired
+
         result = get_memory_instance().search(query=search_req.query, filters=filters, **params)
-        return _apply_metadata_filters(result, category_filter, project_filter, search_req.top_k) if has_post_filter else result
+        if has_post_filter:
+            result = _apply_metadata_filters(
+                result, category_filter, project_filter, None if use_temporal else search_req.top_k
+            )
+        if use_temporal:
+            result = temporal.rerank_search_results(
+                search_req.query,
+                result,
+                top_k=search_req.top_k if search_req.top_k is not None else requested_top_k,
+                explain=bool(search_req.explain),
+            )
+        return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
@@ -650,7 +666,12 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
 
 
 @app.put("/memories/{memory_id}", summary="Update a memory")
-def update_memory(memory_id: str, updated_memory: MemoryUpdate, _auth=Depends(verify_auth)):
+def update_memory(
+    memory_id: str,
+    updated_memory: MemoryUpdate,
+    background_tasks: BackgroundTasks,
+    _auth=Depends(verify_auth),
+):
     """Update an existing memory."""
     try:
         fields_set = getattr(updated_memory, "model_fields_set", getattr(updated_memory, "__fields_set__", set()))
@@ -661,7 +682,10 @@ def update_memory(memory_id: str, updated_memory: MemoryUpdate, _auth=Depends(ve
             params["metadata"] = updated_memory.metadata
         if "expiration_date" in fields_set:
             params["expiration_date"] = updated_memory.expiration_date
-        return get_memory_instance().update(**params)
+        result = get_memory_instance().update(**params)
+        if "text" in fields_set and updated_memory.text:
+            background_tasks.add_task(temporal.auto_extract_temporal_single, memory_id, updated_memory.text)
+        return result
     except (ValueError, Mem0ValidationError) as e:
         raise _client_error(e)
     except Exception:

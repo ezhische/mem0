@@ -22,13 +22,15 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from models import RequestLog, User
 from pydantic import BaseModel, Field
 from rate_limit import limiter
-from memory_utils import ALL_MEMORIES_LIMIT, filter_memories_by_categories, list_all_memories, normalize_category_list
+import dedup
+from memory_utils import ALL_MEMORIES_LIMIT, filter_memories, list_all_memories, normalize_category_list, normalize_project_name
 from routers import analytics as analytics_router
 from routers import api_keys as api_keys_router
 from routers import auth as auth_router
 from routers import categories as categories_router
 from routers import entities as entities_router
 from routers import export as export_router
+from routers import projects as projects_router
 from routers import requests as requests_router
 from schemas import MessageResponse
 from server_state import (
@@ -195,6 +197,7 @@ app.include_router(requests_router.router)
 app.include_router(analytics_router.router)
 app.include_router(export_router.router)
 app.include_router(categories_router.router)
+app.include_router(projects_router.router)
 
 
 class Message(BaseModel):
@@ -207,6 +210,7 @@ class MemoryCreate(BaseModel):
     user_id: Optional[str] = None
     agent_id: Optional[str] = None
     run_id: Optional[str] = None
+    project: Optional[str] = Field(None, description="Optional project name stored in metadata.project.")
     metadata: Optional[Dict[str, Any]] = None
     expiration_date: Optional[str] = Field(None, description="Expiration date in YYYY-MM-DD format.")
     infer: Optional[bool] = Field(None, description="Whether to extract facts from messages. Defaults to True.")
@@ -227,6 +231,7 @@ class SearchRequest(BaseModel):
     agent_id: Optional[str] = Field(None, description="Deprecated: pass inside `filters` instead.", deprecated=True)
     category: Optional[str] = Field(None, description="Filter results by a single category name (or '__uncategorized__').")
     categories: Optional[List[str]] = Field(None, description="Filter results matching any of the given category names.")
+    project: Optional[str] = Field(None, description="Filter results by metadata.project (or '__none__').")
     filters: Optional[Dict[str, Any]] = None
     top_k: Optional[int] = Field(None, description="Maximum number of results to return.")
     threshold: Optional[float] = Field(None, description="Minimum similarity score for results.")
@@ -391,22 +396,128 @@ def generate_instructions(req: GenerateInstructionsRequest, _auth=Depends(verify
         raise upstream_error()
 
 
+def _reconcile_infer_false(
+    raw_messages: List[Dict[str, Any]],
+    add_params: Dict[str, Any],
+    scope_filters: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    mem = get_memory_instance()
+    results: List[Dict[str, Any]] = []
+    for msg in raw_messages:
+        if msg.get("role") == "system":
+            continue
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        decision = dedup.reconcile_fact(content, scope_filters, metadata=metadata)
+        action = decision.get("action")
+        if action == "SKIP":
+            if decision.get("merged_metadata"):
+                dedup.apply_metadata_to_existing(decision["target_id"], decision["merged_metadata"])
+            results.append({"id": decision["target_id"], "memory": decision["target_memory"], "event": "NONE"})
+        elif action == "UPDATE":
+            mem.update(
+                memory_id=decision["target_id"],
+                text=decision["merged_text"],
+                metadata=decision.get("merged_metadata"),
+            )
+            results.append({"id": decision["target_id"], "memory": decision["merged_text"], "event": "UPDATE"})
+        else:
+            res = mem.add(messages=[msg], **add_params)
+            if isinstance(res, dict) and isinstance(res.get("results"), list):
+                results.extend(res["results"])
+    return results
+
+
+def _reconcile_infer_true_results(
+    raw_results: List[Dict[str, Any]],
+    scope_filters: Dict[str, Any],
+    metadata: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    mem = get_memory_instance()
+    final_results: List[Dict[str, Any]] = []
+    for item in raw_results:
+        if item.get("event") == "ADD" and item.get("id") and item.get("memory"):
+            decision = dedup.reconcile_fact(
+                str(item["memory"]),
+                scope_filters,
+                metadata=metadata,
+                exclude_id=str(item["id"]),
+            )
+            action = decision.get("action")
+            if action == "SKIP":
+                mem.delete(str(item["id"]))
+                if decision.get("merged_metadata"):
+                    dedup.apply_metadata_to_existing(decision["target_id"], decision["merged_metadata"])
+                final_results.append({"id": decision["target_id"], "memory": decision["target_memory"], "event": "NONE"})
+                continue
+            if action == "UPDATE":
+                mem.update(
+                    memory_id=decision["target_id"],
+                    text=decision["merged_text"],
+                    metadata=decision.get("merged_metadata"),
+                )
+                mem.delete(str(item["id"]))
+                final_results.append({"id": decision["target_id"], "memory": decision["merged_text"], "event": "UPDATE"})
+                continue
+        final_results.append(item)
+    return final_results
+
+
 @app.post("/memories", summary="Create memories")
 def add_memory(memory_create: MemoryCreate, background_tasks: BackgroundTasks, _auth=Depends(verify_auth)):
-    """Store new memories."""
+    """Store new memories with verbatim length guard and semantic deduplication."""
     if not any([memory_create.user_id, memory_create.agent_id, memory_create.run_id]):
         raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
 
-    params = {k: v for k, v in memory_create.model_dump().items() if v is not None and k != "messages"}
+    raw_messages = [m.model_dump() for m in memory_create.messages]
+    dedup.validate_verbatim_length(raw_messages, memory_create.infer)
+
+    metadata = dict(memory_create.metadata or {})
+    project_name = normalize_project_name(memory_create.project)
+    if project_name:
+        metadata["project"] = project_name
+
+    params = {
+        k: v for k, v in memory_create.model_dump().items()
+        if v is not None and k not in ("messages", "project", "metadata")
+    }
+    if metadata:
+        params["metadata"] = metadata
+
+    scope_filters = {
+        k: v for k, v in {
+            "user_id": memory_create.user_id,
+            "agent_id": memory_create.agent_id,
+            "run_id": memory_create.run_id,
+        }.items() if v
+    }
+    effective_infer = True if memory_create.infer is None else bool(memory_create.infer)
+
     try:
-        response = get_memory_instance().add(messages=[m.model_dump() for m in memory_create.messages], **params)
-        results = response.get("results") if isinstance(response, dict) else None
+        if not effective_infer:
+            results = _reconcile_infer_false(raw_messages, params, scope_filters, metadata or None)
+            response = {"results": results}
+        else:
+            response = get_memory_instance().add(messages=raw_messages, **params)
+            raw_results = response.get("results") if isinstance(response, dict) else None
+            if isinstance(raw_results, list) and raw_results:
+                results = _reconcile_infer_true_results(raw_results, scope_filters, metadata or None)
+                response = {**response, "results": results}
+            else:
+                results = raw_results
+
         if results:
             telemetry.log_dashboard_nudge_once(DASHBOARD_URL)
-            explicit_cats = (memory_create.metadata or {}).get("categories")
+            explicit_cats = metadata.get("categories")
             if not explicit_cats:
-                background_tasks.add_task(categories_router.auto_categorize_added_results, results)
+                to_categorize = [r for r in results if r.get("event") in ("ADD", "UPDATE")]
+                if to_categorize:
+                    background_tasks.add_task(categories_router.auto_categorize_added_results, to_categorize)
         return JSONResponse(content=response)
+    except HTTPException:
+        raise
     except (ValueError, Mem0ValidationError) as e:
         raise _client_error(e)
     except Exception:
@@ -416,11 +527,16 @@ def add_memory(memory_create: MemoryCreate, background_tasks: BackgroundTasks, _
 
 
 
-def _apply_category_filter(data: Any, categories: List[str], top_k: Optional[int]) -> Any:
-    if not categories:
+def _apply_metadata_filters(
+    data: Any,
+    categories: List[str],
+    project: Optional[str],
+    top_k: Optional[int],
+) -> Any:
+    if not categories and not normalize_project_name(project):
         return data
     items = data.get("results", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-    filtered = filter_memories_by_categories(items, categories, limit=top_k)
+    filtered = filter_memories(items, categories=categories, project=project, limit=top_k)
     return {"results": filtered} if isinstance(data, dict) else filtered
 
 
@@ -431,29 +547,41 @@ def get_all_memories(
     run_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     category: Optional[str] = None,
+    project: Optional[str] = None,
     top_k: Optional[int] = Query(None, ge=0, le=ALL_MEMORIES_LIMIT),
     show_expired: bool = Query(False),
     _auth=Depends(verify_auth),
 ):
     """Retrieve stored memories. Lists all memories when no identifier is provided (admin only)."""
+    has_post_filter = bool(category or normalize_project_name(project))
     try:
         if not any([user_id, run_id, agent_id]):
             auth_type = getattr(request.state, "auth_type", "none")
             if _auth is not None and _auth.role != "admin" and auth_type not in {"admin_api_key", "disabled"}:
                 raise HTTPException(status_code=403, detail="Admin role required to list all memories.")
             # Admin all-memory listing is intentionally raw; scoped get_all below applies expiry visibility.
-            fetch_limit = ALL_MEMORIES_LIMIT if category else (top_k if top_k is not None else ALL_MEMORIES_LIMIT)
-            return _apply_category_filter(list_all_memories(limit=fetch_limit), [category] if category else [], top_k)
+            fetch_limit = ALL_MEMORIES_LIMIT if has_post_filter else (top_k if top_k is not None else ALL_MEMORIES_LIMIT)
+            return _apply_metadata_filters(
+                list_all_memories(limit=fetch_limit),
+                [category] if category else [],
+                project,
+                top_k,
+            )
         filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v
         }
         params = {"filters": filters}
-        if category:
+        if has_post_filter:
             params["top_k"] = ALL_MEMORIES_LIMIT
         elif top_k is not None:
             params["top_k"] = top_k
         params["show_expired"] = show_expired
-        return _apply_category_filter(get_memory_instance().get_all(**params), [category] if category else [], top_k)
+        return _apply_metadata_filters(
+            get_memory_instance().get_all(**params),
+            [category] if category else [],
+            project,
+            top_k,
+        )
     except HTTPException:
         raise
     except Exception:
@@ -484,6 +612,8 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
                 category_filter.extend(normalize_category_list(filters.pop(filter_cat_key)))
         category_filter = normalize_category_list(category_filter)
 
+        project_filter = normalize_project_name(search_req.project) or normalize_project_name(filters.pop("project", None))
+
         deprecated_keys = []
         for entity_key in ("user_id", "agent_id", "run_id"):
             entity_val = getattr(search_req, entity_key, None)
@@ -496,8 +626,9 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
                 ", ".join(deprecated_keys),
                 ", ".join(f'"{k}": "..."' for k in deprecated_keys),
             )
+        has_post_filter = bool(category_filter or project_filter)
         params = {}
-        if category_filter:
+        if has_post_filter:
             requested_top_k = search_req.top_k if search_req.top_k is not None else 10
             params["top_k"] = max(requested_top_k * 5, 100)
         elif search_req.top_k is not None:
@@ -509,7 +640,7 @@ def search_memories(search_req: SearchRequest, _auth=Depends(verify_auth)):
         if search_req.show_expired is not None:
             params["show_expired"] = search_req.show_expired
         result = get_memory_instance().search(query=search_req.query, filters=filters, **params)
-        return _apply_category_filter(result, category_filter, search_req.top_k) if category_filter else result
+        return _apply_metadata_filters(result, category_filter, project_filter, search_req.top_k) if has_post_filter else result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:

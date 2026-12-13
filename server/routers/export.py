@@ -10,7 +10,7 @@ from auth import verify_auth
 from errors import upstream_error
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from memory_utils import SCAN_LIMIT, filter_memories_by_categories, list_all_memories
+from memory_utils import SCAN_LIMIT, filter_memories, list_all_memories
 from server_state import get_memory_instance
 
 router = APIRouter(prefix="/export", tags=["export"])
@@ -56,11 +56,12 @@ def _fetch_memories(
     agent_id: Optional[str],
     run_id: Optional[str],
     category: Optional[str],
+    project: Optional[str],
     limit: int,
     show_expired: bool,
 ) -> List[Dict[str, Any]]:
     filters = {k: v for k, v in {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}.items() if v}
-    fetch_limit = max(limit, SCAN_LIMIT) if category else limit
+    fetch_limit = max(limit, SCAN_LIMIT) if (category or project) else limit
     if filters:
         result = get_memory_instance().get_all(filters=filters, top_k=fetch_limit, show_expired=show_expired)
         raw = result.get("results", []) if isinstance(result, dict) else []
@@ -70,8 +71,13 @@ def _fetch_memories(
             today_iso = datetime.now(timezone.utc).date().isoformat()
             raw = [row for row in raw if not _is_expired(row.get("expiration_date"), today_iso)]
     normalized = [_normalize_memory_record(row) for row in raw]
-    if category:
-        normalized = filter_memories_by_categories(normalized, [category], limit=limit)
+    if category or project:
+        normalized = filter_memories(
+            normalized,
+            categories=[category] if category else None,
+            project=project,
+            limit=limit,
+        )
     return normalized
 
 
@@ -94,6 +100,7 @@ def export_memories(
     agent_id: Optional[str] = Query(default=None),
     run_id: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
+    project: Optional[str] = Query(default=None),
     limit: int = Query(default=SCAN_LIMIT, ge=1, le=50_000),
     show_expired: bool = Query(default=False),
     download: bool = Query(default=True),
@@ -111,6 +118,7 @@ def export_memories(
             agent_id=agent_id,
             run_id=run_id,
             category=category,
+            project=project,
             limit=limit,
             show_expired=show_expired,
         )
@@ -121,7 +129,7 @@ def export_memories(
 
     exported_at = datetime.now(timezone.utc)
     stamp = exported_at.strftime("%Y%m%d-%H%M%S")
-    active_filters = {k: v for k, v in {"user_id": user_id, "agent_id": agent_id, "run_id": run_id, "category": category}.items() if v}
+    active_filters = {k: v for k, v in {"user_id": user_id, "agent_id": agent_id, "run_id": run_id, "category": category, "project": project}.items() if v}
 
     if format == "csv":
         content = _render_csv(records)

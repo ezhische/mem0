@@ -55,14 +55,17 @@ When to search (search_memories):
   or decision being discussed.
 - Before asking the user something they may already have told an assistant (preferences, setup,
   earlier decisions), and when they refer to something as already known ("as before", "my server").
-- A search is cheap; when unsure whether memory could help, search. You can pass `category` (see `list_categories`) to narrow `search_memories` or `get_memories` to a specific topic.
+- A search is cheap; when unsure whether memory could help, search. You can pass `category` (see `list_categories`) and/or `project` (see `list_projects`) to narrow `search_memories` or `get_memories`.
 
 When to save (add_memory):
 - Durable facts about the user and their work: preferences, how they like things done, decisions
   and the reasons for them, project and environment facts, corrections they gave you.
 - Save when you learn it, not at the end of the conversation.
-- Write each memory so it stands alone: name the project or thing it is about, use absolute dates
-  instead of "today" or "last week", and say why when the reason matters.
+- Keep each memory atomic and concise (1-3 sentences, max ~500 chars). Do NOT dump multi-paragraph
+  changelogs, commit lists, or full specs into Mem0 — keep detailed docs in the project's repo.
+  Verbatim saves (`infer=false`) over 800 chars are rejected with HTTP 400.
+- Write each memory so it stands alone: name the project or thing it is about, pass `project` when
+  applicable, use absolute dates instead of "today" or "last week", and say why when the reason matters.
 
 Do not save:
 - Passwords, API keys, tokens, or other secrets.
@@ -153,26 +156,29 @@ async def list_categories() -> str:
 
 
 @mcp.tool()
+async def list_projects() -> str:
+    """List distinct `project` tags and their memory counts."""
+    return _dump(await _api("GET", "/projects"))
+
+
+@mcp.tool()
 async def add_memory(
     text: str,
     metadata: Optional[dict] = None,
     infer: bool = True,
     categories: Optional[list[str]] = None,
+    project: Optional[str] = None,
 ) -> str:
     """Save durable information to the user's shared long-term memory.
 
-    Use for preferences, decisions and their reasons, project and environment
-    facts, and corrections from the user. Never pass secrets (passwords, keys,
-    tokens) or temporary task state.
+    Keep each memory concise and atomic (1-3 sentences). Never dump multi-paragraph
+    changelogs/specs (keep those in the project's repository) and never pass secrets.
+    Verbatim saves (`infer=false`) over 800 characters are rejected with HTTP 400.
 
-    Write `text` in plain language so that a different assistant with no
-    context understands it: name the project or thing it concerns and use
-    absolute dates. By default the server extracts individual facts from the
-    text and merges them with existing memories; set infer=false to store the
-    text verbatim as one memory (use this for exact wording such as commands,
-    paths, or identifiers). `metadata` is optional free-form tags, for example
-    {"project": "name"}. `categories` is optional; when omitted, the server
-    auto-categorizes new memories in the background.
+    The server runs semantic deduplication and contradiction updates (`SKIP`/`UPDATE`/`ADD`)
+    on both `infer=true` and `infer=false`. Pass `project` (e.g. `"mem0-selfhosted"`)
+    when the fact belongs to a specific project. `categories` is optional; when omitted,
+    the server auto-categorizes new/updated memories in the background.
     """
     body: dict[str, Any] = {
         "messages": [{"role": "user", "content": text}],
@@ -182,22 +188,29 @@ async def add_memory(
     merged_meta = dict(metadata) if metadata else {}
     if categories:
         merged_meta["categories"] = categories
+    if project and project.strip():
+        merged_meta["project"] = project.strip()
     if merged_meta:
         body["metadata"] = merged_meta
     return _dump(await _api("POST", "/memories", json=body))
 
 
 @mcp.tool()
-async def search_memories(query: str, top_k: int = 10, category: Optional[str] = None) -> str:
+async def search_memories(
+    query: str,
+    top_k: int = 10,
+    category: Optional[str] = None,
+    project: Optional[str] = None,
+) -> str:
     """Search the user's shared long-term memory by meaning.
 
     Call this at the start of a task for the topic at hand, and before asking
     the user about preferences, setup, or earlier decisions. Phrase `query` as
     a natural-language question or topic; search again with different wording
     if the first result set misses. Optionally pass `category` (see
-    `list_categories`) to restrict results to that category. Returns memories
-    with ids (needed for update_memory and delete_memory) and relevance scores;
-    low-scoring results may be unrelated.
+    `list_categories`) and/or `project` (see `list_projects`) to narrow results.
+    Returns memories with ids (needed for update_memory and delete_memory) and
+    relevance scores; low-scoring results may be unrelated.
     """
     body: dict[str, Any] = {
         "query": query,
@@ -206,20 +219,28 @@ async def search_memories(query: str, top_k: int = 10, category: Optional[str] =
     }
     if category:
         body["category"] = category
+    if project and project.strip():
+        body["project"] = project.strip()
     return _dump(await _api("POST", "/search", json=body))
 
 
 @mcp.tool()
-async def get_memories(top_k: int = 100, category: Optional[str] = None) -> str:
+async def get_memories(
+    top_k: int = 100,
+    category: Optional[str] = None,
+    project: Optional[str] = None,
+) -> str:
     """List stored memories without a query.
 
     For reviewing or cleaning up what is remembered. Optionally pass `category`
-    (or `"__uncategorized__"`) to filter by category. To find memories about a
-    specific topic use search_memories instead.
+    (or `"__uncategorized__"`) and/or `project` (or `"__none__"`) to filter results.
+    To find memories about a specific topic use search_memories instead.
     """
     params: dict[str, Any] = {"user_id": DEFAULT_USER_ID, "top_k": max(1, min(top_k, 1000))}
     if category:
         params["category"] = category
+    if project and project.strip():
+        params["project"] = project.strip()
     return _dump(await _api("GET", "/memories", params=params))
 
 

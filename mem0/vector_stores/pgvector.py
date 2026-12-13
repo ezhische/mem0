@@ -382,19 +382,44 @@ class PGVector(VectorStoreBase):
         filter_conditions, filter_params = _build_filter_conditions(filters)
         filter_clause = sql.SQL("AND " + " AND ".join(filter_conditions)) if filter_conditions else sql.SQL("")
 
+        tokens = list(dict.fromkeys(t.lower() for t in re.findall(r"[0-9A-Za-zА-Яа-яЁё]{2,}", query or "")))[:16]
+
         try:
             with self._get_cursor() as cur:
-                cur.execute(
-                    sql.SQL("""
-                    SELECT id, ts_rank_cd(to_tsvector('simple', payload->>'text_lemmatized'), plainto_tsquery('simple', %s)) AS score, payload
-                    FROM {}
-                    WHERE to_tsvector('simple', payload->>'text_lemmatized') @@ plainto_tsquery('simple', %s)
-                    {}
-                    ORDER BY score DESC
-                    LIMIT %s
-                    """).format(self._col(), filter_clause),
-                    (query, query, *filter_params, top_k),
-                )
+                if tokens:
+                    or_tsq = " | ".join(tokens)
+                    cur.execute(
+                        sql.SQL("""
+                        WITH q AS (
+                            SELECT %s::text[] AS terms, to_tsquery('simple', %s) AS tsq
+                        )
+                        SELECT id,
+                               (
+                                   (SELECT count(*)::float FROM unnest(q.terms) AS term
+                                    WHERE to_tsvector('simple', COALESCE(payload->>'text_lemmatized', payload->>'data', '')) @@ to_tsquery('simple', term)) * 2.2
+                                   + LEAST(ts_rank_cd(to_tsvector('simple', COALESCE(payload->>'text_lemmatized', payload->>'data', '')), q.tsq, 1) * 5.0, 2.0)
+                               ) AS score,
+                               payload
+                        FROM {}, q
+                        WHERE to_tsvector('simple', COALESCE(payload->>'text_lemmatized', payload->>'data', '')) @@ q.tsq
+                        {}
+                        ORDER BY score DESC
+                        LIMIT %s
+                        """).format(self._col(), filter_clause),
+                        (tokens, or_tsq, *filter_params, top_k),
+                    )
+                else:
+                    cur.execute(
+                        sql.SQL("""
+                        SELECT id, ts_rank_cd(to_tsvector('simple', COALESCE(payload->>'text_lemmatized', payload->>'data', '')), plainto_tsquery('simple', %s), 1) AS score, payload
+                        FROM {}
+                        WHERE to_tsvector('simple', COALESCE(payload->>'text_lemmatized', payload->>'data', '')) @@ plainto_tsquery('simple', %s)
+                        {}
+                        ORDER BY score DESC
+                        LIMIT %s
+                        """).format(self._col(), filter_clause),
+                        (query or "", query or "", *filter_params, top_k),
+                    )
 
                 results = cur.fetchall()
             return [OutputData(id=str(r[0]), score=float(r[1]), payload=r[2]) for r in results]

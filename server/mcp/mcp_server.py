@@ -251,6 +251,12 @@ async def get_memory(memory_id: str) -> str:
 
 
 @mcp.tool()
+async def get_memory_history(memory_id: str) -> str:
+    """Fetch change history (ADD/UPDATE/DELETE events) for a memory by id."""
+    return _dump(await _api("GET", f"/memories/{memory_id}/history"))
+
+
+@mcp.tool()
 async def update_memory(
     memory_id: str,
     text: Optional[str] = None,

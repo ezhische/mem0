@@ -27,7 +27,7 @@ def lemmatize_for_bm25(text: str) -> str:
     """
     from mem0.utils.spacy_models import get_nlp_lemma
 
-    nlp = get_nlp_lemma()
+    nlp = get_nlp_lemma(text)
     if nlp is None:
         return text
 
@@ -39,7 +39,7 @@ def lemmatize_for_bm25(text: str) -> str:
             continue
 
         lemma = token.lemma_
-        if lemma.isalnum():
+        if any(ch.isalnum() for ch in lemma) and all(ch.isalnum() or ch in "-_" for ch in lemma):
             tokens.append(lemma)
 
         # Also add original if it ends in -ing and differs from lemma.

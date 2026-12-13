@@ -8,6 +8,11 @@ COPY server/requirements.txt /tmp/requirements.txt
 RUN grep -v '^mem0ai' /tmp/requirements.txt > /tmp/server-requirements.txt \
     && pip install --no-cache-dir -r /tmp/server-requirements.txt
 
+# Install spaCy + EN/RU small models in a dedicated layer so mem0 code edits rebuild fast.
+RUN pip install --no-cache-dir "spacy>=3.7.0" \
+    && python -m spacy download en_core_web_sm \
+    && python -m spacy download ru_core_news_sm
+
 COPY pyproject.toml README.md LICENSE /src/
 COPY mem0 /src/mem0
 RUN pip install --no-cache-dir /src

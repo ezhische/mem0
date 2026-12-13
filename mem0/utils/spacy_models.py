@@ -1,25 +1,40 @@
 """
-Shared spaCy model loader.
+Shared spaCy model loader supporting English and Russian pipelines.
 
 Consolidates spaCy model loading into a single module so that
-entity_extraction and lemmatization share one instance instead of
+entity_extraction and lemmatization share cached instances instead of
 each loading their own copy from disk.
 """
 
+from __future__ import annotations
+
 import logging
+import re
 import threading
+from typing import Dict, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-_nlp_full = None
-_nlp_lemma = None
-_load_failed_full = False
-_load_failed_lemma = False
+_MODEL_BY_LANG: Dict[str, str] = {
+    "en": "en_core_web_sm",
+    "ru": "ru_core_news_sm",
+}
+_CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+
+_models: Dict[Tuple[str, Tuple[str, ...]], object] = {}
+_failed: Set[Tuple[str, Tuple[str, ...]]] = set()
 _lock = threading.Lock()
 
 
-def _ensure_model_available():
-    """Download en_core_web_sm if spaCy is installed but model is missing."""
+def detect_spacy_lang(text: Optional[str] = None) -> str:
+    """Pick spaCy language code for `text` (Russian if Cyrillic is present, else English)."""
+    if text and _CYRILLIC_RE.search(text):
+        return "ru"
+    return "en"
+
+
+def _ensure_model_available(model_name: str) -> None:
+    """Download `model_name` if spaCy is installed but the package is missing."""
     try:
         import spacy
     except ImportError:
@@ -27,65 +42,57 @@ def _ensure_model_available():
             "spaCy is not installed. Install it with: pip install mem0ai[nlp]"
         )
 
-    if not spacy.util.is_package("en_core_web_sm"):
-        logger.info("Downloading spaCy model en_core_web_sm...")
+    if not spacy.util.is_package(model_name):
+        logger.info("Downloading spaCy model %s...", model_name)
         try:
             from spacy.cli import download
 
-            download("en_core_web_sm")
-            logger.info("spaCy model en_core_web_sm downloaded successfully")
+            download(model_name)
+            logger.info("spaCy model %s downloaded successfully", model_name)
         except Exception as e:
             raise RuntimeError(
-                f"Failed to download spaCy model en_core_web_sm: {e}. "
-                "Please install manually: python -m spacy download en_core_web_sm"
+                f"Failed to download spaCy model {model_name}: {e}. "
+                f"Please install manually: python -m spacy download {model_name}"
             ) from e
 
 
-def get_nlp_full():
+def _get_model(lang: str, disable: Tuple[str, ...]):
+    """Load and cache a spaCy pipeline for `(lang, disable)` thread-safely."""
+    key = (lang, disable)
+    if key in _failed:
+        return None
+    if key in _models:
+        return _models[key]
+
+    with _lock:
+        if key in _models:
+            return _models[key]
+        if key in _failed:
+            return None
+
+        model_name = _MODEL_BY_LANG.get(lang, _MODEL_BY_LANG["en"])
+        try:
+            _ensure_model_available(model_name)
+            import spacy
+
+            nlp = spacy.load(model_name, disable=list(disable))
+            _models[key] = nlp
+            logger.info("spaCy model loaded: %s (disable=%s)", model_name, disable)
+            return nlp
+        except Exception as e:
+            logger.warning("Failed to load spaCy model %s: %s", model_name, e)
+            _failed.add(key)
+
+    if lang != "en":
+        return _get_model("en", disable)
+    return None
+
+
+def get_nlp_full(text: Optional[str] = None):
     """Return spaCy model with all pipelines (NER, tagger, etc.) for entity extraction."""
-    global _nlp_full, _load_failed_full
-    if _load_failed_full:
-        return None
-    if _nlp_full is not None:
-        return _nlp_full
-    with _lock:
-        if _nlp_full is not None:
-            return _nlp_full
-        if _load_failed_full:
-            return None
-        try:
-            _ensure_model_available()
-            import spacy
-
-            _nlp_full = spacy.load("en_core_web_sm")
-            logger.info("spaCy full model loaded")
-        except Exception as e:
-            logger.warning(f"Failed to load spaCy full model: {e}")
-            _load_failed_full = True
-            return None
-    return _nlp_full
+    return _get_model(detect_spacy_lang(text), ())
 
 
-def get_nlp_lemma():
-    """Return spaCy model with only lemmatizer for BM25 text processing."""
-    global _nlp_lemma, _load_failed_lemma
-    if _load_failed_lemma:
-        return None
-    if _nlp_lemma is not None:
-        return _nlp_lemma
-    with _lock:
-        if _nlp_lemma is not None:
-            return _nlp_lemma
-        if _load_failed_lemma:
-            return None
-        try:
-            _ensure_model_available()
-            import spacy
-
-            _nlp_lemma = spacy.load("en_core_web_sm", disable=["ner", "parser"])
-            logger.info("spaCy lemma model loaded")
-        except Exception as e:
-            logger.warning(f"Failed to load spaCy lemma model: {e}")
-            _load_failed_lemma = True
-            return None
-    return _nlp_lemma
+def get_nlp_lemma(text: Optional[str] = None):
+    """Return spaCy model with only lemmatizer components for BM25 processing."""
+    return _get_model(detect_spacy_lang(text), ("ner", "parser"))

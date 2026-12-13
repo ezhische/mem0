@@ -109,6 +109,7 @@ _ACCEPTED_NER_LABELS = {
     "NORP",
     "LAW",
     "LANGUAGE",
+    "PER",
 }
 
 _REJECTED_NER_LABELS = {
@@ -139,6 +140,19 @@ _GENERIC_SINGLE_ENTITY_TERMS = {
     "session",
     "system",
     "top",
+    "пользователь",
+    "ассистент",
+    "агент",
+    "клиент",
+    "человек",
+    "люди",
+    "система",
+    "память",
+    "сообщение",
+    "разговор",
+    "диалог",
+    "чат",
+    "сессия",
 }
 
 # Modifiers that describe circumstance, not content
@@ -455,6 +469,8 @@ def _is_name_like_token(tok, tokens: list | None = None, idx: int | None = None)
         return True
     if _has_internal_cap_or_digit(tok.text):
         return True
+    if tok.pos_ == "X" and tok.is_ascii and (tokens is None or idx is None or not _is_sentence_start(tokens, idx)):
+        return True
     return (
         tokens is not None
         and idx is not None
@@ -503,7 +519,7 @@ def _add_ner_candidates(doc, candidates: list[_EntityCandidate]) -> None:
         ent_tokens = _strip_trailing_metric_counts(list(ent), tokens)
         if not ent_tokens:
             continue
-        if any(tok.pos_ == "CCONJ" and tok.text.lower() == "and" for tok in ent_tokens):
+        if any(tok.pos_ == "CCONJ" and tok.text.lower() in {"and", "и"} for tok in ent_tokens):
             continue
         if len(ent_tokens) == 1 and _is_bad_single_name_token(ent_tokens[0]):
             continue
@@ -579,16 +595,23 @@ def _add_proper_name_candidates(tokens: list, candidates: list[_EntityCandidate]
 
 
 def _add_quoted_candidates(text: str, candidates: list[_EntityCandidate]) -> None:
-    for m in re.finditer(r'"([^"]+)"', text):
-        if len(m.group(1).strip()) > 2:
-            _add_candidate(candidates, "QUOTED", m.group(1).strip(), "quoted", -1, -1, 0.75, 3)
-    for m in re.finditer(r"(?:^|[\s\(\[{,;])'([^']+)'(?=[\s\.,;:!?\)\]]|$)", text):
-        if len(m.group(1).strip()) > 2:
-            _add_candidate(candidates, "QUOTED", m.group(1).strip(), "quoted", -1, -1, 0.75, 3)
+    for pattern in (
+        r'"([^"]+)"',
+        r"«([^»]+)»",
+        r"(?:^|[\s\(\[{,;])'([^']+)'(?=[\s\.,;:!?\)\]]|$)",
+    ):
+        for m in re.finditer(pattern, text):
+            val = m.group(1).strip()
+            if len(val) > 2:
+                _add_candidate(candidates, "QUOTED", val, "quoted", -1, -1, 0.75, 3)
 
 
 def _add_topic_phrase_candidates(doc, candidates: list[_EntityCandidate]) -> None:
-    for chunk in doc.noun_chunks:
+    try:
+        chunks = list(doc.noun_chunks)
+    except NotImplementedError:
+        return
+    for chunk in chunks:
         chunk_tokens = list(chunk)
         split_indices: list[int] = []
         poss_splits: list[int] = []
@@ -752,7 +775,7 @@ def extract_entities(text: str) -> list[tuple[str, str]]:
     """Extract typed entity candidates from text."""
     from mem0.utils.spacy_models import get_nlp_full
 
-    nlp = get_nlp_full()
+    nlp = get_nlp_full(text)
     if nlp is None:
         return []
     return _extract_entities_from_doc(nlp(text))
@@ -763,10 +786,20 @@ def extract_entities_batch(texts: list[str], batch_size: int = 32) -> list[list[
     if not texts:
         return []
 
-    from mem0.utils.spacy_models import get_nlp_full
+    from mem0.utils.spacy_models import detect_spacy_lang, get_nlp_full
 
-    nlp = get_nlp_full()
-    if nlp is None:
-        return [[] for _ in texts]
+    results: list[list[tuple[str, str]]] = [[] for _ in texts]
+    buckets: dict[str, list[tuple[int, str]]] = {}
+    for idx, text in enumerate(texts):
+        lang = detect_spacy_lang(text)
+        buckets.setdefault(lang, []).append((idx, text))
 
-    return [_extract_entities_from_doc(doc) for doc in nlp.pipe(texts, batch_size=batch_size)]
+    for lang, items in buckets.items():
+        nlp = get_nlp_full(items[0][1])
+        if nlp is None:
+            continue
+        docs = nlp.pipe((text for _, text in items), batch_size=batch_size)
+        for (idx, _), doc in zip(items, docs):
+            results[idx] = _extract_entities_from_doc(doc)
+
+    return results
